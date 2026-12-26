@@ -278,6 +278,81 @@ class ManagerTests(unittest.TestCase):
         self.assertIn(b"Disabled.esp", raw_restored.splitlines())
         self.assertNotIn(b"BrandNew.esp", raw_restored)
 
+    def make(self, files, mod, into=""):
+        game = self.t / "g"
+        for rel, text in files.items():
+            (game / rel).parent.mkdir(parents=True, exist_ok=True)
+            (game / rel).write_text(text)
+        profile = m.new_profile("1")
+        profile["game"] = str(game)
+        m.CONFIG.update(current="Game", games={"Game": profile})
+        m.use("Game")
+        for rel, text in mod.items():
+            (m.MODS / "mod" / rel).parent.mkdir(parents=True, exist_ok=True)
+            (m.MODS / "mod" / rel).write_text(text)
+        profile["mods"].append({"name": "mod", "on": True, "into": into})
+        return game, profile
+
+    def test_edited_file_keeps_original(self):
+        game, profile = self.make({"a.ini": "original"}, {"a.ini": "mod"})
+        m.apply_mods(profile)
+        (game / "a.ini").write_text("edited")
+        m.restore_all(profile)
+        with self.assertRaises(ValueError):
+            m.apply_mods(profile)
+        m.restore_all(profile, "restore")
+        self.assertEqual((game / "a.ini").read_text(), "original")
+        saved = list((m.BACKUP.parent / "changed").rglob("a.ini"))
+        self.assertEqual(saved[0].read_text(), "edited")
+
+    def test_keep_edited_file_saves_original(self):
+        game, profile = self.make({"a.ini": "original"}, {"a.ini": "mod"})
+        m.apply_mods(profile)
+        (game / "a.ini").write_text("edited")
+        m.restore_all(profile, "keep")
+        self.assertEqual((game / "a.ini").read_text(), "edited")
+        self.assertFalse(profile["installed"])
+        saved = list((m.BACKUP.parent / "changed").rglob("a.ini"))
+        self.assertEqual(saved[0].read_text(), "original")
+
+    def test_content_folder_is_not_a_wrapper(self):
+        game, profile = self.make({"Data/x.esm": ""}, {"textures/armor/a.dds": "t"}, "Data")
+        m.apply_mods(profile)
+        self.assertTrue((game / "Data/textures/armor/a.dds").exists())
+
+    def test_logicmods_pak_is_not_moved(self):
+        game, profile = self.make({"G/Content/Paks/base.pak": ""}, {"G/Content/Paks/LogicMods/x.pak": "p"})
+        m.apply_mods(profile)
+        self.assertTrue((game / "G/Content/Paks/LogicMods/x.pak").exists())
+
+    def test_second_profile_on_same_folder_is_refused(self):
+        game, profile = self.make({"a.ini": "original"}, {"a.ini": "mod"})
+        m.apply_mods(profile)
+        other = m.new_profile("2")
+        other["game"] = str(game)
+        m.CONFIG["games"]["Other"] = other
+        m.use("Other")
+        with self.assertRaises(ValueError):
+            m.apply_mods(other)
+
+    def test_failed_apply_is_rolled_back(self):
+        game, profile = self.make({"a": "A", "z": "Z"}, {"a": "1", "z": "2"})
+        real, written = m.shutil.copy2, []
+
+        def locked_second_file(source, target):
+            if Path(target).parent == game:
+                written.append(target)
+                if len(written) == 2:
+                    raise PermissionError("locked")
+            return real(source, target)
+
+        m.shutil.copy2 = locked_second_file
+        self.addCleanup(setattr, m.shutil, "copy2", real)
+        with self.assertRaises(OSError):
+            m.apply_mods(profile)
+        self.assertEqual([(game / n).read_text() for n in "az"], ["A", "Z"])
+        self.assertFalse(profile["installed"])
+
 
 if __name__ == "__main__":
     unittest.main()

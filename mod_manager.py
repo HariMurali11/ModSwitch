@@ -1,5 +1,5 @@
 """ModSwitch for loose-file PC mods. Needs Python 3.9+ (standard library only). Run: python mod_manager.py"""
-import hashlib, json, os, re, shutil, subprocess, sys, tempfile, zipfile, zlib, configparser
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, zipfile, zlib, configparser
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 import tkinter as tk
@@ -13,6 +13,10 @@ STATE = ROOT / "state.json"
 CONFIG = {}
 GAME = Path()
 KEEP = {"natives", "reframework", "data", "bepinex", "mods", "~mods", "custom"}
+# Folders that are mod content, never a packaging wrapper.
+CONTENT = {"textures", "meshes", "scripts", "sound", "music", "interface", "strings", "materials", "video",
+           "seq", "mcm", "skse", "f4se", "sfse", "obse", "nvse", "plugins", "patchers", "config", "content",
+           "paks", "models", "maps", "cfg"}
 SKIP = {"modinfo.ini", "screenshot.jpg", "screenshot.png", "readme.txt"}
 PLUGIN_EXTS = {".esp", ".esm", ".esl"}
 ARCHIVE_EXTS = {".pak", ".vpk", ".bsa", ".ba2", ".assets", ".bundle"}
@@ -614,13 +618,13 @@ def plan_files(state, game):
                 elif kind == ".cht" and "cheats" not in folders:
                     rel = Path("cheats") / rel
                 hint = archive_routing_hint(game, rel)
-                if hint and not rel.as_posix().lower().startswith(hint.lower()):
+                if hint and len(rel.parts) == 1:
                     rel = Path(hint) / rel.name
             plan[rel.as_posix().lower()] = (rel, source)
     return plan
 
 
-def mod_root(folder):
+def mod_root(folder, into=""):
     """Skip wrapper folders: find the level holding modinfo.ini or natives/."""
     while True:
         items = list(folder.iterdir())
@@ -628,7 +632,10 @@ def mod_root(folder):
         if "modinfo.ini" in names or len(items) != 1 or not items[0].is_dir():
             return folder
         # A folder the game already has is part of the mod, not a wrapper.
-        if items[0].name.lower() in KEEP or (GAME.is_absolute() and (GAME / items[0].name).is_dir()):
+        name = items[0].name
+        if name.lower() in KEEP | CONTENT:
+            return folder
+        if GAME.is_absolute() and ((GAME / name).is_dir() or (GAME / into / name).is_dir()):
             return folder
         folder = items[0]
 
@@ -656,7 +663,7 @@ def mod_files(mod):
         if not already_wrapped:
             into = f"{into}/{mod['name']}" if into else mod["name"]
     else:
-        root = mod_root(base)
+        root = mod_root(base, into)
     if into:
         top = into.split("/")[0].lower()
         if any(i.is_dir() and i.name.lower() == top for i in root.iterdir()):
@@ -700,36 +707,77 @@ def _remove_plugin_lines(state):
     path.write_text("".join(l + "\n" for l in kept), encoding="utf-8", errors="surrogateescape")
 
 
-def restore_all(state, force=False):
+def _is_changed(game, entry):
+    """True if the file differs from both what was installed and the original."""
+    target, expected = game / entry["rel"], entry.get("sha256")
+    if not expected or not target.is_file():
+        return False
+    actual = _file_sha256(target)
+    if actual == expected:
+        return False
+    backup = BACKUP / entry["rel"]
+    return not (entry["original"] and backup.is_file() and _file_sha256(backup) == actual)
+
+
+def changed_files(state):
+    """Installed files that something else has edited since Apply."""
+    game = Path(state["game"])
+    return [e["rel"] for e in state["installed"].values() if _is_changed(game, e)]
+
+
+def _aside_dir():
+    """A new folder for copies that would otherwise be overwritten."""
+    return BACKUP.parent / "changed" / f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns()}"
+
+
+def _set_aside(source, folder, rel):
+    (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, folder / rel)
+
+
+def restore_all(state, changed=None):
     """Return the game folder to how it was before any mods.
 
-    Skips files changed after apply (e.g., by a game update) unless force=True,
-    and skips entries whose backup file is missing instead of aborting.
-    Returns a list of warning strings for any skipped files.
+    Files edited since apply are left alone and stay tracked, unless changed is
+    "restore" (put originals back, saving the edited copies) or "keep" (keep the
+    edited files, saving the originals). Returns a list of warning strings.
     """
     game = Path(state["game"])
-    used = []
-    warnings = []
-    for entry in state["installed"].values():
-        target = game / entry["rel"]
-        expected = entry.get("sha256")
-        if expected and not force and target.exists():
-            if _file_sha256(target) != expected:
-                warnings.append(f"Skipped (changed since apply): {entry['rel']}")
-                continue
-        if entry["original"]:
-            backup = BACKUP / entry["rel"]
-            if not backup.exists():
-                warnings.append(f"Skipped (missing backup): {entry['rel']}")
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(backup, target)
-            used.append(backup)
-        else:
-            target.unlink(missing_ok=True)
-    _remove_created_dirs(state, game)
-    _remove_plugin_lines(state)
-    state["installed"].clear()
+    used, warnings, remaining = [], [], {}
+    aside = _aside_dir()
+    for key, entry in state["installed"].items():
+        rel = entry["rel"]
+        target, backup = game / rel, BACKUP / rel
+        try:
+            if _is_changed(game, entry):
+                if changed is None:
+                    warnings.append(f"Skipped (changed since apply): {rel}")
+                    remaining[key] = entry
+                    continue
+                if changed == "keep":
+                    if entry["original"] and backup.is_file():
+                        _set_aside(backup, aside / "original", rel)
+                        used.append(backup)
+                    continue
+                _set_aside(target, aside / "edited", rel)
+            if not entry["original"]:
+                target.unlink(missing_ok=True)
+            elif not backup.is_file():
+                warnings.append(f"Skipped (missing backup): {rel}")
+            else:
+                if not (target.is_file() and _file_sha256(target) == _file_sha256(backup)):
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(backup, target)
+                used.append(backup)
+        except OSError as error:
+            warnings.append(f"Could not restore {rel}: {error}")
+            remaining[key] = entry
+    if aside.exists():
+        warnings.append(f"Copies saved in: {aside}")
+    if not remaining:
+        _remove_created_dirs(state, game)
+        _remove_plugin_lines(state)
+    state["installed"] = remaining
     save(state)
     for backup in used:
         backup.unlink(missing_ok=True)
@@ -747,44 +795,86 @@ def _track_new_dirs(state, target, game):
         current = current.parent
 
 
+def _shared_folder_profile(state):
+    """Name of another profile with mods applied to the same or a nested folder."""
+    def folder(path):
+        return Path(os.path.normcase(os.path.realpath(path)))
+
+    mine = folder(state["game"])
+    for name, other in CONFIG.get("games", {}).items():
+        if other is state or not other.get("installed") or not other.get("game"):
+            continue
+        theirs = folder(other["game"])
+        if mine.is_relative_to(theirs) or theirs.is_relative_to(mine):
+            return name
+    return None
+
+
 def apply_mods(state):
     """Restore, then install enabled mods top to bottom (lower ones win)."""
+    other = _shared_folder_profile(state)
+    if other:
+        raise ValueError(f"'{other}' has mods applied to this folder. Switch to it and restore first.")
+    edited = changed_files(state)
+    if edited:
+        raise ValueError("Changed since apply: " + ", ".join(edited[:5]) + ". Click Restore original first.")
     warnings = restore_all(state)
+    if state["installed"]:
+        raise OSError("Some files could not be restored: " + "; ".join(warnings[:5]))
     game = Path(state["game"])
-    plan = plan_files(state, game)
+    try:
+        plan = plan_files(state, game)
+    except ValueError as error:
+        raise ValueError(f"{error}\n\nNo mods are applied.") from error
+    aside = _aside_dir()
     try:
         for key, (rel, source) in plan.items():
             target = game / rel
             original = target.exists()
             if original:
-                (BACKUP / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, BACKUP / rel)
+                backup = BACKUP / rel
+                # A leftover backup may be the only copy of an original.
+                if backup.is_file() and _file_sha256(backup) != _file_sha256(target):
+                    _set_aside(backup, aside / "old-backup", rel)
+                    warnings.append(f"Saved an older backup of {rel.as_posix()} in: {aside}")
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(target, backup)
             state["installed"][key] = {"rel": rel.as_posix(), "original": original}
             _track_new_dirs(state, target, game)
+    except OSError:
+        state["installed"].clear()  # no game file has been written yet
+        state.pop("created_dirs", None)
+        raise
     finally:
         save(state)  # written before any game file changes, so a crash can be undone
-    for key, (rel, source) in plan.items():
-        target = game / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if isinstance(source, bytes):
-            target.write_bytes(source)
-        else:
-            shutil.copy2(source, target)
-        state["installed"][key]["sha256"] = _file_sha256(target)
-    save(state)
-    name = CONFIG.get("current", "")
-    plugins_file = detect_plugins_file(name, game)
-    if plugins_file and plan:
-        newer = name.lower().replace("\u2122", "").replace("\u00ae", "").strip().endswith(
-            ("skyrim special edition", "fallout 4", "starfield"))
-        changes = sync_plugins_txt(plugins_file, [str(r) for r, _ in plan.values()], use_asterisk=newer)
-        if changes:
-            state["plugins_added"] = {
-                "file": str(plugins_file),
-                "names": changes["added"],
-                "enabled": changes["enabled"],
-            }
-            save(state)
+    try:
+        for key, (rel, source) in plan.items():
+            target = game / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(source, bytes):
+                target.write_bytes(source)
+            else:
+                shutil.copy2(source, target)
+            state["installed"][key]["sha256"] = _file_sha256(target)
+        save(state)
+        name = CONFIG.get("current", "")
+        plugins_file = detect_plugins_file(name, game)
+        if plugins_file and plan:
+            newer = name.lower().replace("\u2122", "").replace("\u00ae", "").strip().endswith(
+                ("skyrim special edition", "fallout 4", "starfield"))
+            changes = sync_plugins_txt(plugins_file, [str(r) for r, _ in plan.values()], use_asterisk=newer)
+            if changes:
+                state["plugins_added"] = {
+                    "file": str(plugins_file),
+                    "names": changes["added"],
+                    "enabled": changes["enabled"],
+                }
+                save(state)
+    except OSError as error:
+        restore_all(state)
+        result = ("Some files could not be undone. Click Restore original." if state["installed"]
+                  else "All changes were undone.")
+        raise OSError(f"{error}\n{result}") from error
     return warnings
 
 
@@ -1087,7 +1177,7 @@ class App(tk.Tk):
     def _run_fomod_dialog(self, mod_root_dir, fomod_xml):
         data = parse_fomod(fomod_xml)
         if not data["steps"]:
-            return
+            return True
         win = tk.Toplevel(self)
         win.title(f"FOMOD Installer — {data['name']}")
         win.geometry("580x480")
@@ -1134,7 +1224,7 @@ class App(tk.Tk):
         ttk.Button(footer, text="Install selected options", style="Accent.TButton", command=confirm).pack(side="right")
         self.wait_window(win)
         if not chosen["ok"]:
-            return
+            return False
         src_base = fomod_xml.parent.parent
         staged = mod_root_dir.parent / (mod_root_dir.name + "_fomod_tmp")
         if staged.exists():
@@ -1157,6 +1247,7 @@ class App(tk.Tk):
                     shutil.copy2(src_path, dst_path)
         shutil.rmtree(mod_root_dir, ignore_errors=True)
         staged.replace(mod_root_dir)
+        return True
 
     def add(self):
         for path in filedialog.askopenfilenames(
@@ -1178,7 +1269,9 @@ class App(tk.Tk):
                     "FOMOD Installer detected",
                     f"{name} includes a FOMOD installer. Run it now to pick options?",
                 ):
-                    self._run_fomod_dialog(dest, fomod_xml)
+                    if not self._run_fomod_dialog(dest, fomod_xml):
+                        shutil.rmtree(dest, ignore_errors=True)
+                        continue
                 self.state_data["mods"].append({"name": name, "on": False,
                     "into": self.state_data.get("into", ""), "keep": self.state_data.get("keep", False)})
             except Exception as error:
@@ -1226,7 +1319,7 @@ class App(tk.Tk):
             else:
                 self.show_toast(done, "#22c55e")
         except ValueError as error:
-            messagebox.showerror("Failed", f"{error}\n\nNo mods are applied.")
+            messagebox.showerror("Failed", str(error))
         except OSError as error:
             messagebox.showerror("Failed", f"{error}\n\nClose the game and try again.")
 
@@ -1234,7 +1327,17 @@ class App(tk.Tk):
         self.run_task(apply_mods, "Enabled mods are installed.")
 
     def restore(self):
-        self.run_task(restore_all, "Game files restored.")
+        changed = None
+        edited = changed_files(self.state_data) if self.state_data["installed"] else []
+        if edited:
+            answer = messagebox.askyesnocancel(
+                "Files changed since Apply",
+                "\n".join(edited[:10]) + "\n\nYes: put the originals back.\nNo: keep the current files."
+                "\n\nThe other version is saved in manager_data either way.")
+            if answer is None:
+                return
+            changed = "restore" if answer else "keep"
+        self.run_task(lambda state: restore_all(state, changed), "Game files restored.")
 
 
 if __name__ == "__main__":
