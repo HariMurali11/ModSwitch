@@ -1,0 +1,7 @@
+manager_data/
+custom_games.json
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
