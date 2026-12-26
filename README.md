@@ -29,9 +29,9 @@ Switch loose-file mods on and off, back up originals automatically, and restore 
 ## Quick Start
 **Windows .exe (no Python needed):** download `ModSwitch.exe` from [Releases](https://github.com/HariMurali11/ModSwitch/releases), put it in its own folder (not Program Files) and run it. It saves data beside itself. It is unsigned, so Windows may warn you.
 
-**From source:** `git clone https://github.com/HariMurali11/ModSwitch.git`
+**From source:**
 1. Install [Python 3.9+](https://www.python.org/downloads/) (keep **tcl/tk** selected).
-2. Download or clone this repository.
+2. Run `git clone https://github.com/HariMurali11/ModSwitch.git`.
 3. Double-click `run.bat` (or run `python mod_manager.py`).
 4. Click **Find my games** (or **Popular games**) → **Add mod…** → **On / Off** → **Apply to game**.
 

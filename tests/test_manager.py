@@ -209,6 +209,75 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual((game / "Game.sfc").read_bytes(), b"HELLO_WORLD")
         self.assertFalse((game / "cheats").exists())
 
+    def test_restore_skips_externally_updated_file(self):
+        game = self.t / "upd"
+        (game / "Data").mkdir(parents=True)
+        (game / "Data/a.txt").write_text("v1")
+        profile = m.new_profile("1")
+        profile["game"] = str(game)
+        m.CONFIG.update(current="Game", games={"Game": profile})
+        m.use("Game")
+        (m.MODS / "mod/Data").mkdir(parents=True)
+        (m.MODS / "mod/Data/a.txt").write_text("mod")
+        profile["mods"].append({"name": "mod", "on": True, "into": ""})
+        m.apply_mods(profile)
+        # Simulate a game update replacing the file
+        (game / "Data/a.txt").write_text("v2")
+        warnings = m.restore_all(profile)
+        self.assertEqual((game / "Data/a.txt").read_text(), "v2")
+        self.assertEqual(len(warnings), 1)
+
+    def test_restore_skips_missing_backup(self):
+        game = self.t / "miss"
+        (game / "Data").mkdir(parents=True)
+        (game / "Data/a.txt").write_text("old_a")
+        (game / "Data/b.txt").write_text("old_b")
+        profile = m.new_profile("1")
+        profile["game"] = str(game)
+        m.CONFIG.update(current="Game", games={"Game": profile})
+        m.use("Game")
+        (m.MODS / "mod/Data").mkdir(parents=True)
+        (m.MODS / "mod/Data/a.txt").write_text("mod_a")
+        (m.MODS / "mod/Data/b.txt").write_text("mod_b")
+        profile["mods"].append({"name": "mod", "on": True, "into": ""})
+        m.apply_mods(profile)
+        (m.BACKUP / "Data/a.txt").unlink()
+        warnings = m.restore_all(profile)
+        self.assertEqual((game / "Data/b.txt").read_text(), "old_b")
+        self.assertEqual(len(warnings), 1)
+
+    def test_plugins_surrogateescape_and_enable_existing(self):
+        game = self.t / "sky2"
+        (game / "Data").mkdir(parents=True)
+        local = self.t / "local2"
+        txt = local / "Skyrim Special Edition/plugins.txt"
+        txt.parent.mkdir(parents=True)
+        # Include a raw Windows-1252 accented byte (0xe9 = é)
+        txt.write_bytes(b"*Caf\xe9.esp\nDisabled.esp\n")
+        old = m.os.environ.get("LOCALAPPDATA")
+        m.os.environ["LOCALAPPDATA"] = str(local)
+        self.addCleanup(lambda: m.os.environ.pop("LOCALAPPDATA") if old is None
+                        else m.os.environ.__setitem__("LOCALAPPDATA", old))
+        name = "The Elder Scrolls V: Skyrim Special Edition"
+        profile = m.new_profile("1")
+        profile["game"] = str(game)
+        m.CONFIG.update(current=name, games={name: profile})
+        m.use(name)
+        (m.MODS / "a/Data").mkdir(parents=True)
+        (m.MODS / "a/Data/Disabled.esp").write_text("x")
+        (m.MODS / "a/Data/BrandNew.esp").write_text("x")
+        profile["mods"].append({"name": "a", "on": True, "into": ""})
+        m.apply_mods(profile)
+        raw_after = txt.read_bytes()
+        self.assertIn(b"*Caf\xe9.esp", raw_after)
+        self.assertIn(b"*Disabled.esp", raw_after)
+        self.assertIn(b"*BrandNew.esp", raw_after)
+        m.restore_all(profile)
+        raw_restored = txt.read_bytes()
+        self.assertIn(b"*Caf\xe9.esp", raw_restored)
+        self.assertIn(b"Disabled.esp", raw_restored.splitlines())
+        self.assertNotIn(b"BrandNew.esp", raw_restored)
+
 
 if __name__ == "__main__":
     unittest.main()

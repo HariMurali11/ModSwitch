@@ -1,5 +1,5 @@
 """ModSwitch for loose-file PC mods. Needs Python 3.9+ (standard library only). Run: python mod_manager.py"""
-import json, os, re, shutil, subprocess, sys, tempfile, zipfile, zlib, configparser
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, zipfile, zlib, configparser
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 import tkinter as tk
@@ -61,7 +61,6 @@ PRESETS = {
     "Fallout: New Vegas": ("Data", False),
     "Fallout 4": ("Data", False),
     "Starfield": ("Data", False),
-    "Baldur's Gate 3": ("Data", False),
     "Cyberpunk 2077": ("", False),
     "The Witcher 3: Wild Hunt": ("mods", True),
     "Elden Ring": ("Game", False),
@@ -82,9 +81,6 @@ PRESETS = {
     "Monster Hunter Rise": ("", False),
     "Red Dead Redemption 2": ("", False),
     "Grand Theft Auto V": ("mods", False),
-    "Hearts of Iron IV": ("mod", True),
-    "Stellaris": ("mod", True),
-    "Crusader Kings III": ("mod", True),
     "Left 4 Dead 2": ("left4dead2/addons", False),
     "Team Fortress 2": ("tf/custom", True),
     "Garry's Mod": ("garrysmod/addons", True),
@@ -92,8 +88,6 @@ PRESETS = {
     "Palworld": ("Pal/Content/Paks/~mods", False),
     "Hogwarts Legacy": ("Phoenix/Content/Paks/~mods", False),
     "S.T.A.L.K.E.R. 2": ("Stalker2/Content/Paks/~mods", False),
-    "Factorio": ("mods", True),
-    "Project Zomboid": ("mods", True),
     "Mount & Blade II: Bannerlord": ("Modules", True),
     "Emulator / ROM hacks": ("", False),
 }
@@ -252,6 +246,25 @@ def _find_extractor(suffix):
     return None
 
 
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _safe_move_extracted(staging, dest):
+    """Move extracted files from staging into dest after checking for path escapes or symlinks."""
+    base = staging.resolve()
+    for p in staging.rglob("*"):
+        if p.is_symlink() or not p.resolve().is_relative_to(base):
+            raise ValueError(f"Unsafe path or symlink inside archive: {p.name}")
+    dest.mkdir(parents=True, exist_ok=True)
+    for item in staging.iterdir():
+        shutil.move(str(item), str(dest / item.name))
+
+
 def extract_archive(path, dest):
     """Extract .zip natively; extract .7z/.rar via 7-Zip, UnRAR, or bsdtar if available."""
     archive = Path(path)
@@ -271,17 +284,19 @@ def extract_archive(path, dest):
         raise RuntimeError(
             f"Extracting {suffix} requires 7-Zip, WinRAR (UnRAR), or bsdtar on your system."
         )
-    dest.mkdir(parents=True, exist_ok=True)
     exe = Path(tool).name.lower()
-    if "unrar" in exe:
-        cmd = [tool, "x", "-y", str(archive), str(dest) + os.sep]
-    elif "tar" in exe:
-        cmd = [tool, "-xf", str(archive), "-C", str(dest)]
-    else:
-        cmd = [tool, "x", "-y", f"-o{dest}", str(archive)]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(res.stderr.strip() or res.stdout.strip() or f"{exe} failed.")
+    with tempfile.TemporaryDirectory(prefix="modswitch_extract_") as tmp:
+        staging = Path(tmp)
+        if "unrar" in exe:
+            cmd = [tool, "x", "-y", str(archive), str(staging) + os.sep]
+        elif "tar" in exe:
+            cmd = [tool, "-xf", str(archive), "-C", str(staging)]
+        else:
+            cmd = [tool, "x", "-y", f"-o{staging}", str(archive)]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(res.stderr.strip() or res.stdout.strip() or f"{exe} failed.")
+        _safe_move_extracted(staging, dest)
 
 
 def find_fomod_config(folder):
@@ -351,7 +366,7 @@ def detect_plugins_file(game_name, game_path):
 
 
 def sync_plugins_txt(plugins_file, installed_rels, use_asterisk=True):
-    """Add enabled .esp/.esm/.esl plugins from installed_rels to plugins.txt without losing user entries."""
+    """Enable/add .esp/.esm/.esl plugins in plugins.txt without losing user entries or raw bytes."""
     plugins = []
     seen = set()
     for rel in installed_rels:
@@ -362,27 +377,38 @@ def sync_plugins_txt(plugins_file, installed_rels, use_asterisk=True):
                 seen.add(key)
                 plugins.append(p.name)
     if not plugins:
-        return False
+        return {}
+    want = {name.lower() for name in plugins}
     plugins_file = Path(plugins_file)
     plugins_file.parent.mkdir(parents=True, exist_ok=True)
     lines = []
     existing = set()
+    enabled_existing = []
+    added = []
     if plugins_file.exists():
-        for line in plugins_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw_lines = plugins_file.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+        for line in raw_lines:
             stripped = line.strip()
-            lines.append(line)
             if stripped and not stripped.startswith("#"):
-                existing.add(stripped.lstrip("*").lower())
+                bare = stripped.lstrip("*")
+                low = bare.lower()
+                existing.add(low)
+                if use_asterisk and low in want and not stripped.startswith("*"):
+                    lead = line[:len(line) - len(line.lstrip())]
+                    lines.append(f"{lead}*{line.lstrip()}")
+                    enabled_existing.append(bare)
+                    continue
+            lines.append(line)
     prefix = "*" if use_asterisk else ""
-    changed = False
     for name in plugins:
         if name.lower() not in existing:
             lines.append(f"{prefix}{name}")
             existing.add(name.lower())
-            changed = True
-    if changed:
-        plugins_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return changed
+            added.append(name)
+    if added or enabled_existing:
+        plugins_file.write_text("\n".join(lines) + "\n", encoding="utf-8", errors="surrogateescape")
+        return {"added": added, "enabled": enabled_existing}
+    return {}
 
 
 def archive_routing_hint(game_path, rel):
@@ -656,22 +682,49 @@ def _remove_plugin_lines(state):
     added = state.pop("plugins_added", None)
     if not added or not Path(added["file"]).exists():
         return
-    path, names = Path(added["file"]), {n.lower() for n in added["names"]}
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    kept = [l for l in lines if l.strip().lstrip("*").lower() not in names]
-    path.write_text("".join(l + "\n" for l in kept), encoding="utf-8")
+    path = Path(added["file"])
+    remove_names = {n.lower() for n in added.get("names", [])}
+    disable_names = {n.lower() for n in added.get("enabled", [])}
+    lines = path.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    kept = []
+    for line in lines:
+        stripped = line.strip()
+        bare_low = stripped.lstrip("*").lower()
+        if bare_low in remove_names:
+            continue
+        if bare_low in disable_names and stripped.startswith("*"):
+            lead = line[:len(line) - len(line.lstrip())]
+            kept.append(lead + line.lstrip()[1:])
+            continue
+        kept.append(line)
+    path.write_text("".join(l + "\n" for l in kept), encoding="utf-8", errors="surrogateescape")
 
 
-def restore_all(state):
-    """Return the game folder to how it was before any mods. Safe to run again if interrupted."""
+def restore_all(state, force=False):
+    """Return the game folder to how it was before any mods.
+
+    Skips files changed after apply (e.g., by a game update) unless force=True,
+    and skips entries whose backup file is missing instead of aborting.
+    Returns a list of warning strings for any skipped files.
+    """
     game = Path(state["game"])
     used = []
+    warnings = []
     for entry in state["installed"].values():
         target = game / entry["rel"]
+        expected = entry.get("sha256")
+        if expected and not force and target.exists():
+            if _file_sha256(target) != expected:
+                warnings.append(f"Skipped (changed since apply): {entry['rel']}")
+                continue
         if entry["original"]:
+            backup = BACKUP / entry["rel"]
+            if not backup.exists():
+                warnings.append(f"Skipped (missing backup): {entry['rel']}")
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(BACKUP / entry["rel"], target)
-            used.append(BACKUP / entry["rel"])
+            shutil.copy2(backup, target)
+            used.append(backup)
         else:
             target.unlink(missing_ok=True)
     _remove_created_dirs(state, game)
@@ -680,6 +733,7 @@ def restore_all(state):
     save(state)
     for backup in used:
         backup.unlink(missing_ok=True)
+    return warnings
 
 
 def _track_new_dirs(state, target, game):
@@ -695,7 +749,7 @@ def _track_new_dirs(state, target, game):
 
 def apply_mods(state):
     """Restore, then install enabled mods top to bottom (lower ones win)."""
-    restore_all(state)
+    warnings = restore_all(state)
     game = Path(state["game"])
     plan = plan_files(state, game)
     try:
@@ -709,23 +763,29 @@ def apply_mods(state):
             _track_new_dirs(state, target, game)
     finally:
         save(state)  # written before any game file changes, so a crash can be undone
-    for rel, source in plan.values():
-        (game / rel).parent.mkdir(parents=True, exist_ok=True)
+    for key, (rel, source) in plan.items():
+        target = game / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
         if isinstance(source, bytes):
-            (game / rel).write_bytes(source)
+            target.write_bytes(source)
         else:
-            shutil.copy2(source, game / rel)
+            shutil.copy2(source, target)
+        state["installed"][key]["sha256"] = _file_sha256(target)
+    save(state)
     name = CONFIG.get("current", "")
     plugins_file = detect_plugins_file(name, game)
     if plugins_file and plan:
-        before = set(plugins_file.read_text(encoding="utf-8", errors="replace").splitlines()) if plugins_file.exists() else set()
         newer = name.lower().replace("\u2122", "").replace("\u00ae", "").strip().endswith(
             ("skyrim special edition", "fallout 4", "starfield"))
-        if sync_plugins_txt(plugins_file, [str(r) for r, _ in plan.values()], use_asterisk=newer):
-            after = plugins_file.read_text(encoding="utf-8").splitlines()
-            state["plugins_added"] = {"file": str(plugins_file),
-                                      "names": [l.lstrip("*") for l in after if l not in before]}
+        changes = sync_plugins_txt(plugins_file, [str(r) for r, _ in plan.values()], use_asterisk=newer)
+        if changes:
+            state["plugins_added"] = {
+                "file": str(plugins_file),
+                "names": changes["added"],
+                "enabled": changes["enabled"],
+            }
             save(state)
+    return warnings
 
 
 class App(tk.Tk):
@@ -872,7 +932,7 @@ class App(tk.Tk):
             self.state_data["mods"].append({"name": mod_name, "on": True, "into": "", "keep": False})
         save()
         self.refresh()
-        self.status["text"] = "Demo running: showcasing load order, .esp plugins & clean restore…"
+        self.status["text"] = "Demo running: showcasing load order, backups & clean restore (sandboxed)…"
         self.show_toast("Demo loaded: 3 sample mods staged!", "#8b5cf6")
         self._animate_progress(lambda: self.show_toast("Demo ready • Click Apply to game or Restore original", "#22c55e", 4000))
 
@@ -1030,27 +1090,48 @@ class App(tk.Tk):
             return
         win = tk.Toplevel(self)
         win.title(f"FOMOD Installer — {data['name']}")
-        win.geometry("560x440")
+        win.geometry("580x480")
         win.grab_set()
-        frame = ttk.Frame(win, padding=10)
-        frame.pack(fill="both", expand=True)
-        vars_by_opt = []
+
+        container = ttk.Frame(win)
+        container.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+        canvas = tk.Canvas(container, bg="#181a1f", highlightthickness=0)
+        scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
+        frame = ttk.Frame(canvas, padding=6)
+        frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        selected_getters = []
         for step in data["steps"]:
             ttk.Label(frame, text=step["name"], font=("TkDefaultFont", 10, "bold")).pack(anchor="w", pady=(6, 2))
             for group in step["groups"]:
+                gtype = group["type"]
                 lf = ttk.LabelFrame(frame, text=group["name"], padding=6)
                 lf.pack(fill="x", pady=4)
-                for opt in group["options"]:
-                    v = tk.BooleanVar(value=(group["type"] == "SelectAll"))
-                    ttk.Checkbutton(lf, text=opt["name"], variable=v).pack(anchor="w")
-                    vars_by_opt.append((v, opt))
+                if gtype in ("SelectExactlyOne", "SelectAtMostOne"):
+                    choice = tk.StringVar(value="0" if gtype == "SelectExactlyOne" else "")
+                    if gtype == "SelectAtMostOne":
+                        ttk.Radiobutton(lf, text="(None)", variable=choice, value="").pack(anchor="w")
+                    for idx, opt in enumerate(group["options"]):
+                        ttk.Radiobutton(lf, text=opt["name"], variable=choice, value=str(idx)).pack(anchor="w")
+                        selected_getters.append((lambda c=choice, i=str(idx): c.get() == i, opt))
+                else:
+                    for opt in group["options"]:
+                        v = tk.BooleanVar(value=(gtype == "SelectAll"))
+                        ttk.Checkbutton(lf, text=opt["name"], variable=v).pack(anchor="w")
+                        selected_getters.append((v.get, opt))
         chosen = {"ok": False}
 
         def confirm():
             chosen["ok"] = True
             win.destroy()
 
-        ttk.Button(frame, text="Install selected options", command=confirm).pack(pady=10)
+        footer = ttk.Frame(win, padding=(10, 4, 10, 10))
+        footer.pack(fill="x", side="bottom")
+        ttk.Button(footer, text="Install selected options", style="Accent.TButton", command=confirm).pack(side="right")
         self.wait_window(win)
         if not chosen["ok"]:
             return
@@ -1059,8 +1140,8 @@ class App(tk.Tk):
         if staged.exists():
             shutil.rmtree(staged, ignore_errors=True)
         staged.mkdir(parents=True, exist_ok=True)
-        for v, opt in vars_by_opt:
-            if not v.get():
+        for is_selected, opt in selected_getters:
+            if not is_selected():
                 continue
             for kind, src_rel, dst_rel in opt["files"]:
                 src_path = src_base / Path(src_rel.replace("\\", "/"))
@@ -1136,8 +1217,14 @@ class App(tk.Tk):
         if not self.state_data["game"] or not Path(self.state_data["game"]).is_dir():
             return messagebox.showwarning("No game", "Choose the game folder first.")
         try:
-            task(self.state_data)
-            self.show_toast(done, "#22c55e")
+            warnings = task(self.state_data)
+            if warnings:
+                messagebox.showwarning(
+                    "Completed with warnings",
+                    "\n".join(warnings[:15]) + (f"\n…and {len(warnings) - 15} more." if len(warnings) > 15 else ""),
+                )
+            else:
+                self.show_toast(done, "#22c55e")
         except ValueError as error:
             messagebox.showerror("Failed", f"{error}\n\nNo mods are applied.")
         except OSError as error:
